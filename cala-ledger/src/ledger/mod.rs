@@ -35,6 +35,7 @@ pub struct CalaLedger {
     velocities: Velocities,
     balances: Balances,
     publisher: OutboxPublisher,
+    jobs: Option<job::Jobs>,
 }
 
 impl CalaLedger {
@@ -72,6 +73,13 @@ impl CalaLedger {
         let balances = Balances::new(&pool, &publisher, &journals);
         let velocities = Velocities::new(&pool, &clock);
         let account_sets = AccountSets::new(&pool, &publisher, &accounts, &balances, &clock);
+
+        let jobs = if config.ec_rollup_enabled {
+            Some(Self::start_ec_rollup_job(&pool, &clock, &publisher, &balances).await?)
+        } else {
+            None
+        };
+
         Ok(Self {
             accounts,
             account_sets,
@@ -84,7 +92,50 @@ impl CalaLedger {
             velocities,
             pool,
             clock,
+            jobs,
         })
+    }
+
+    async fn start_ec_rollup_job(
+        pool: &PgPool,
+        clock: &ClockHandle,
+        publisher: &OutboxPublisher,
+        balances: &Balances,
+    ) -> Result<job::Jobs, LedgerError> {
+        let job_config = job::JobSvcConfig::builder()
+            .pool(pool.clone())
+            .clock(clock.clone())
+            // Schema comes from cala migrations; don't run job crate migrations.
+            .exec_migrations(false)
+            .poller_config(job::JobPollerConfig {
+                // Faster than the 5m default so a crashed runner is reclaimed
+                // quickly so EC balances don't stall.
+                job_lost_interval: std::time::Duration::from_secs(20),
+                ..Default::default()
+            })
+            .build()
+            .expect("job svc config");
+        let mut jobs = job::Jobs::init(job_config).await?;
+
+        let spawner = jobs.add_initializer(crate::balance::ec_rollup::EcRollupJobInitializer::new(
+            publisher.inner(),
+            balances,
+        ));
+        jobs.start_poll().await?;
+        spawner
+            .spawn_unique(
+                job::JobId::new(),
+                crate::balance::ec_rollup::EcRollupJobData::default(),
+            )
+            .await?;
+        Ok(jobs)
+    }
+
+    pub async fn shutdown(&self) -> Result<(), LedgerError> {
+        if let Some(jobs) = &self.jobs {
+            jobs.shutdown().await?;
+        }
+        Ok(())
     }
 
     pub fn pool(&self) -> &PgPool {

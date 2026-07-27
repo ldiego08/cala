@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n                v.journal_id AS \"journal_id!: JournalId\",\n                v.account_id AS \"account_id!: AccountId\",\n                m.account_set_id AS \"account_set_id!: AccountSetId\",\n                b.outbox_seq AS \"bootstrap_seq?\"\n            FROM (\n                SELECT DISTINCT journal_id, account_id\n                FROM UNNEST($1::uuid[], $2::uuid[]) AS u(journal_id, account_id)\n            ) v\n            JOIN cala_account_set_member_accounts m ON m.member_account_id = v.account_id\n            JOIN cala_account_sets s\n                ON s.id = m.account_set_id AND s.journal_id = v.journal_id\n            JOIN cala_accounts a\n                ON a.id = m.account_set_id AND a.eventually_consistent = TRUE\n            LEFT JOIN cala_account_sets ms ON ms.id = v.account_id\n            LEFT JOIN cala_account_set_bootstraps b ON b.account_set_id = m.account_set_id\n            WHERE ms.id IS NULL\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "journal_id!: JournalId",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id!: AccountId",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "account_set_id!: AccountSetId",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "bootstrap_seq?",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false,
+      true
+    ]
+  },
+  "hash": "33675ce99b55b86b8b63a98d934f9c141ba9c13cc9ece34cf22c3d4771821cc8"
+}

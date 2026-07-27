@@ -1,0 +1,8 @@
+[test-groups]
+# EC integration tests share one cluster-unique rollup job and database.
+ec-rollup = { max-threads = 1 }
+
+[[profile.default.overrides]]
+# Binaries that contain the tests that start the hosted EC rollup.
+filter = 'binary(account_set) | binary(balance) | binary(effective_balance) | binary(ec_rollup)'
+test-group = 'ec-rollup'

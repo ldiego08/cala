@@ -17,6 +17,7 @@ async fn transaction_effective_date_uses_clock() -> anyhow::Result<()> {
         CalaLedgerConfig::builder()
             .pool(pool)
             .exec_migrations(false)
+            .ec_rollup_enabled(false)
             .clock(clock_handle)
             .build()?,
     )
@@ -56,6 +57,7 @@ async fn clock_advancement_changes_effective_date() -> anyhow::Result<()> {
         CalaLedgerConfig::builder()
             .pool(pool)
             .exec_migrations(false)
+            .ec_rollup_enabled(false)
             .clock(clock_handle)
             .build()?,
     )
@@ -111,6 +113,7 @@ async fn void_transaction_uses_clock_time() -> anyhow::Result<()> {
         CalaLedgerConfig::builder()
             .pool(pool)
             .exec_migrations(false)
+            .ec_rollup_enabled(false)
             .clock(clock_handle)
             .build()?,
     )
@@ -161,6 +164,7 @@ async fn begin_operation_attaches_clock_time() -> anyhow::Result<()> {
         CalaLedgerConfig::builder()
             .pool(pool)
             .exec_migrations(false)
+            .ec_rollup_enabled(false)
             .clock(clock_handle)
             .build()?,
     )
@@ -184,6 +188,7 @@ async fn clock_propagates_through_atomic_operations() -> anyhow::Result<()> {
         CalaLedgerConfig::builder()
             .pool(pool)
             .exec_migrations(false)
+            .ec_rollup_enabled(false)
             .clock(clock_handle)
             .build()?,
     )

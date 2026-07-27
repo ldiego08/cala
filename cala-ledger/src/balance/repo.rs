@@ -450,11 +450,40 @@ impl BalanceRepo {
         Ok(())
     }
 
+    #[instrument(
+        name = "cala_ledger.balances.lock_accounts_shared_in_op",
+        skip_all,
+        err(level = "warn")
+    )]
+    pub(super) async fn lock_accounts_shared_in_op(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        account_ids: &HashSet<AccountId>,
+    ) -> Result<(), BalanceError> {
+        if account_ids.is_empty() {
+            return Ok(());
+        }
+        let mut account_ids: Vec<AccountId> = account_ids.iter().copied().collect();
+        account_ids.sort();
+        sqlx::query!(
+            r#"
+            SELECT pg_advisory_xact_lock_shared($1::int4, hashtext(account_id::text))
+            FROM UNNEST($2::uuid[]) AS v(account_id)
+            "#,
+            EC_SET_LOCK_CLASS,
+            &account_ids as &[AccountId],
+        )
+        .execute(op.as_executor())
+        .await?;
+        Ok(())
+    }
+
     /// Under a SHARED lock on `parent_account_id` and an EXCLUSIVE
     /// lock on `member_id` (both in the 2-arg EC-set lock namespace,
     /// acquired in a single canonically-ordered SQL statement), return
-    /// `true` iff `member_id` has any row in `cala_balance_history`
-    /// for `journal_id`.
+    /// `true` iff `member_id` — or, when `member_id` is an account set,
+    /// any of its transitive leaf accounts — has any row in
+    /// `cala_balance_history` for `journal_id`.
     ///
     /// The EXCLUSIVE on the member is what makes the existence check
     /// stable: any in-flight poster on `member_id` takes SHARED on it
@@ -503,8 +532,18 @@ impl BalanceRepo {
             r#"
             SELECT EXISTS (
                 SELECT 1
-                FROM cala_balance_history
-                WHERE journal_id = $1 AND account_id = $2
+                FROM cala_balance_history h
+                WHERE h.journal_id = $1
+                  AND (
+                    h.account_id = $2
+                    OR h.account_id IN (
+                        SELECT m.member_account_id
+                        FROM cala_account_set_member_accounts m
+                        LEFT JOIN cala_account_sets s ON s.id = m.member_account_id
+                        WHERE m.account_set_id = $2
+                          AND s.id IS NULL
+                    )
+                  )
             ) AS "exists!"
             "#,
             journal_id as JournalId,
@@ -779,6 +818,176 @@ impl BalanceRepo {
         }
         Ok(result)
     }
+
+    #[instrument(
+        name = "balance.fetch_ec_mappings_for_accounts",
+        skip_all,
+        err(level = "warn")
+    )]
+    pub(super) async fn fetch_ec_mappings_for_accounts(
+        &self,
+        journal_ids: &[JournalId],
+        account_ids: &[AccountId],
+    ) -> Result<Vec<EcSetMappingRow>, BalanceError> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT
+                v.journal_id AS "journal_id!: JournalId",
+                v.account_id AS "account_id!: AccountId",
+                m.account_set_id AS "account_set_id!: AccountSetId",
+                b.outbox_seq AS "bootstrap_seq?"
+            FROM (
+                SELECT DISTINCT journal_id, account_id
+                FROM UNNEST($1::uuid[], $2::uuid[]) AS u(journal_id, account_id)
+            ) v
+            JOIN cala_account_set_member_accounts m ON m.member_account_id = v.account_id
+            JOIN cala_account_sets s
+                ON s.id = m.account_set_id AND s.journal_id = v.journal_id
+            JOIN cala_accounts a
+                ON a.id = m.account_set_id AND a.eventually_consistent = TRUE
+            LEFT JOIN cala_account_sets ms ON ms.id = v.account_id
+            LEFT JOIN cala_account_set_bootstraps b ON b.account_set_id = m.account_set_id
+            WHERE ms.id IS NULL
+            "#,
+            journal_ids as &[JournalId],
+            account_ids as &[AccountId],
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| EcSetMappingRow {
+                journal_id: row.journal_id,
+                account_id: row.account_id,
+                account_set_id: row.account_set_id,
+                bootstrap_seq: row.bootstrap_seq,
+            })
+            .collect())
+    }
+
+    #[instrument(name = "balance.fetch_prev_snapshots", skip_all, err(level = "warn"))]
+    pub(super) async fn fetch_prev_snapshots(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        keys: &(Vec<JournalId>, Vec<AccountId>, Vec<String>, Vec<i32>),
+    ) -> Result<HashMap<(JournalId, AccountId, Currency), BalanceSnapshot>, BalanceError> {
+        let (journal_ids, account_ids, currencies, versions) = keys;
+        let rows = sqlx::query!(
+            r#"
+            SELECT h.values
+            FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::int4[])
+                AS v(journal_id, account_id, currency, version)
+            JOIN cala_balance_history h
+                ON h.journal_id = v.journal_id
+               AND h.account_id = v.account_id
+               AND h.currency = v.currency
+               AND h.version = v.version
+            "#,
+            journal_ids as &[JournalId],
+            account_ids as &[AccountId],
+            currencies as &[String],
+            versions as &[i32],
+        )
+        .fetch_all(op.as_executor())
+        .await?;
+
+        let mut result = HashMap::new();
+        for row in rows {
+            let snapshot: BalanceSnapshot =
+                serde_json::from_value(row.values).expect("Failed to deserialize balance snapshot");
+            result.insert(
+                (snapshot.journal_id, snapshot.account_id, snapshot.currency),
+                snapshot,
+            );
+        }
+        Ok(result)
+    }
+
+    #[instrument(name = "balance.find_bootstrap_seq", skip_all, err(level = "warn"))]
+    pub(super) async fn find_bootstrap_seq(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        account_set_id: AccountSetId,
+    ) -> Result<Option<i64>, BalanceError> {
+        let row = sqlx::query!(
+            r#"
+            SELECT outbox_seq
+            FROM cala_account_set_bootstraps
+            WHERE account_set_id = $1
+            "#,
+            account_set_id as AccountSetId,
+        )
+        .fetch_optional(op.as_executor())
+        .await?;
+        Ok(row.map(|r| r.outbox_seq))
+    }
+
+    #[instrument(name = "balance.insert_bootstrap", skip_all, err(level = "warn"))]
+    pub(super) async fn insert_bootstrap(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        account_set_id: AccountSetId,
+        outbox_seq: i64,
+    ) -> Result<(), BalanceError> {
+        sqlx::query!(
+            r#"
+            INSERT INTO cala_account_set_bootstraps (account_set_id, outbox_seq)
+            VALUES ($1, $2)
+            "#,
+            account_set_id as AccountSetId,
+            outbox_seq,
+        )
+        .execute(op.as_executor())
+        .await?;
+        Ok(())
+    }
+
+    #[instrument(name = "balance.max_outbox_seq", skip_all, err(level = "warn"))]
+    pub(super) async fn max_outbox_seq(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+    ) -> Result<i64, BalanceError> {
+        let row = sqlx::query!(
+            r#"SELECT COALESCE(MAX(sequence), 0) AS "seq!" FROM cala_persistent_outbox_events"#
+        )
+        .fetch_one(op.as_executor())
+        .await?;
+        Ok(row.seq)
+    }
+
+    #[instrument(
+        name = "balance.list_unbootstrapped_ec_sets",
+        skip_all,
+        err(level = "warn")
+    )]
+    pub(super) async fn list_unbootstrapped_ec_sets(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(AccountSetId, JournalId)>, BalanceError> {
+        let rows = sqlx::query!(
+            r#"
+            SELECT s.id AS "id!: AccountSetId", s.journal_id AS "journal_id!: JournalId"
+            FROM cala_account_sets s
+            JOIN cala_accounts a ON a.id = s.id AND a.eventually_consistent = TRUE
+            LEFT JOIN cala_account_set_bootstraps b ON b.account_set_id = s.id
+            WHERE b.account_set_id IS NULL
+            ORDER BY s.id
+            LIMIT $1
+            "#,
+            limit,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|r| (r.id, r.journal_id)).collect())
+    }
+}
+
+pub(super) struct EcSetMappingRow {
+    pub(super) journal_id: JournalId,
+    pub(super) account_id: AccountId,
+    pub(super) account_set_id: AccountSetId,
+    pub(super) bootstrap_seq: Option<i64>,
 }
 
 pub(crate) struct MemberBalanceHistoryRow {

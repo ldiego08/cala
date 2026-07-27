@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT EXISTS (\n                SELECT 1\n                FROM cala_balance_history h\n                WHERE h.journal_id = $1\n                  AND (\n                    h.account_id = $2\n                    OR h.account_id IN (\n                        SELECT m.member_account_id\n                        FROM cala_account_set_member_accounts m\n                        LEFT JOIN cala_account_sets s ON s.id = m.member_account_id\n                        WHERE m.account_set_id = $2\n                          AND s.id IS NULL\n                    )\n                  )\n            ) AS \"exists!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "78d3f64b0ce2e99111d3971b608c8fa40d957dc5b370a22be1ab9e4caceb62aa"
+}

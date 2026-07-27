@@ -13,6 +13,7 @@ async fn transaction_post() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 

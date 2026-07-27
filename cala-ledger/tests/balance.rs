@@ -67,6 +67,7 @@ async fn list_current_balances_for_account() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 
@@ -127,6 +128,7 @@ async fn list_current_balances_for_accounts() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 
@@ -184,6 +186,7 @@ async fn list_current_balances_for_account_set() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 
@@ -381,20 +384,29 @@ async fn list_current_balances_for_eventually_consistent_account_set() -> anyhow
     cala.post_transaction(TransactionId::new(), &tx_code, params)
         .await?;
 
-    let ec_before_recalc = cala
-        .balances()
-        .list_for_account(
-            journal.id(),
-            AccountId::from(ec_set.id()),
-            all_balances_query(),
-        )
-        .await?;
-    let ec_before_recalc = balances_by_currency(ec_before_recalc);
-    assert!(ec_before_recalc.is_empty());
-
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
-        .await?;
+    helpers::eventually("EC set converges on both currencies", || {
+        let cala = cala.clone();
+        let journal_id = journal.id();
+        let ec_id = ec_set.id();
+        let inline_id = inline_set.id();
+        async move {
+            for currency in [Currency::BTC, Currency::USD] {
+                let inline = cala
+                    .balances()
+                    .find(journal_id, inline_id, currency)
+                    .await?;
+                match cala.balances().find(journal_id, ec_id, currency).await {
+                    Ok(ec)
+                        if ec.settled() == inline.settled()
+                            && ec.pending() == inline.pending()
+                            && ec.details.version == inline.details.version => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(true)
+        }
+    })
+    .await?;
 
     let ec_balances = cala
         .balances()
@@ -441,5 +453,6 @@ async fn list_current_balances_for_eventually_consistent_account_set() -> anyhow
         assert_balance_amounts_eq(&ec_balances[&currency], &inline_balances[&currency]);
     }
 
+    cala.shutdown().await?;
     Ok(())
 }

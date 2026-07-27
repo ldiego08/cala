@@ -68,6 +68,7 @@ async fn init_cala() -> anyhow::Result<CalaLedger> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     Ok(CalaLedger::init(cala_config).await?)
 }
@@ -218,6 +219,7 @@ async fn concurrent_adds_maintain_transitive_closure() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool.clone())
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
     let journal = cala.journals().create(helpers::test_journal()).await?;

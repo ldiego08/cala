@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO cala_account_set_bootstraps (account_set_id, outbox_seq)\n            VALUES ($1, $2)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "706d9dc638ada842896ad6d1be02e22b152347f1c45f08ca84b4bb77b4f31a5a"
+}
