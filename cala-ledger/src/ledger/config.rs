@@ -14,6 +14,8 @@ pub struct CalaLedgerConfig {
     pub(super) pool: Option<sqlx::PgPool>,
     #[builder(setter(into), default = "Clock::handle().clone()")]
     pub(super) clock: ClockHandle,
+    #[builder(default = "true")]
+    pub(super) ec_rollup_enabled: bool,
 }
 
 impl CalaLedgerConfig {

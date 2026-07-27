@@ -208,6 +208,24 @@ impl EffectiveBalances {
             .min()
             .expect("history is non-empty");
 
+        self.rebuild_from_date_in_op(
+            op,
+            journal_id,
+            account_set_ids,
+            memberships,
+            min_effective_date,
+        )
+        .await
+    }
+
+    pub(super) async fn rebuild_from_date_in_op(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        journal_id: JournalId,
+        account_set_ids: &[AccountSetId],
+        memberships: &HashMap<AccountId, Vec<AccountSetId>>,
+        min_effective_date: NaiveDate,
+    ) -> Result<(), BalanceError> {
         let set_account_ids: Vec<AccountId> = account_set_ids.iter().map(AccountId::from).collect();
 
         self.repo

@@ -5,7 +5,7 @@ use std::hint::black_box;
 
 use cala_perf::{
     attach_velocity_to_account, init_accounts, init_accounts_with_account_sets_depth, init_cala,
-    init_journal,
+    init_cala_with_ec_rollup, init_journal,
     templates::{multi_layer_template, simple_transfer},
 };
 
@@ -260,11 +260,11 @@ fn post_simple_transaction_with_ec_account_set(c: &mut Criterion) {
     });
 }
 
-fn post_and_recalculate_ec_account_set(c: &mut Criterion) {
+fn post_with_ec_stream_convergence(c: &mut Criterion) {
     let rt = create_single_worker_runtime();
 
     let (cala, journal, sender, recipient, sender_set, recipient_set) = rt.block_on(async {
-        let cala = init_cala().await.unwrap();
+        let cala = init_cala_with_ec_rollup().await.unwrap();
         simple_transfer::init(&cala).await.unwrap();
         let journal = init_journal(&cala, false).await.unwrap();
         let (sender, recipient, sender_set, recipient_set) =
@@ -274,10 +274,11 @@ fn post_and_recalculate_ec_account_set(c: &mut Criterion) {
         (cala, journal, sender, recipient, sender_set, recipient_set)
     });
 
-    let sender_set_id = sender_set.id();
+    let _ = sender_set;
     let recipient_set_id = recipient_set.id();
+    let usd: cala_ledger::Currency = "USD".parse().unwrap();
 
-    c.bench_function("10. post_and_recalculate_ec_account_set", |b| {
+    c.bench_function("10. post_with_ec_stream_convergence", |b| {
         b.to_async(&rt).iter(|| async {
             simple_transfer::execute(
                 black_box(&cala),
@@ -287,56 +288,28 @@ fn post_and_recalculate_ec_account_set(c: &mut Criterion) {
             )
             .await
             .unwrap();
-            // Recalculate each set individually — baseline for benchmark #11
-            // which exercises the batched form over the same set of ids.
-            cala.account_sets()
-                .recalculate_balances(black_box(sender_set_id))
+            // Wait until the EC set matches the leaf. Short poll so we measure
+            // consumer lag, not sleep granularity.
+            let leaf = cala
+                .balances()
+                .find(journal.id(), recipient.id(), usd)
                 .await
                 .unwrap();
-            cala.account_sets()
-                .recalculate_balances(black_box(recipient_set_id))
-                .await
-                .unwrap();
+            loop {
+                match cala
+                    .balances()
+                    .find(journal.id(), recipient_set_id, usd)
+                    .await
+                {
+                    Ok(set) if set.settled() == leaf.settled() => break,
+                    _ => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+                }
+            }
         })
     });
-}
 
-fn post_and_batch_recalculate_ec_account_set(c: &mut Criterion) {
-    let rt = create_single_worker_runtime();
-
-    let (cala, journal, sender, recipient, sender_set, recipient_set) = rt.block_on(async {
-        let cala = init_cala().await.unwrap();
-        simple_transfer::init(&cala).await.unwrap();
-        let journal = init_journal(&cala, false).await.unwrap();
-        let (sender, recipient, sender_set, recipient_set) =
-            init_accounts_with_account_sets_depth(&cala, &journal, false, 1, true)
-                .await
-                .unwrap();
-        (cala, journal, sender, recipient, sender_set, recipient_set)
-    });
-
-    let sender_set_id = sender_set.id();
-    let recipient_set_id = recipient_set.id();
-
-    c.bench_function("11. post_and_batch_recalculate_ec_account_set", |b| {
-        b.to_async(&rt).iter(|| async {
-            // Post 1 EC transaction (same cost as benchmark #9)
-            simple_transfer::execute(
-                black_box(&cala),
-                black_box(journal.id()),
-                black_box(sender.id()),
-                black_box(recipient.id()),
-            )
-            .await
-            .unwrap();
-            // Batch recalculate covers all accumulated staleness from this
-            // and previous iterations — amortizes recalculation cost over
-            // many posts, matching the realistic EC usage pattern.
-            cala.account_sets()
-                .recalculate_balances_batch(black_box(&[sender_set_id, recipient_set_id]))
-                .await
-                .unwrap();
-        })
+    rt.block_on(async move {
+        cala.shutdown().await.unwrap();
     });
 }
 
@@ -351,7 +324,6 @@ criterion_group!(
     post_simple_transaction_with_skipped_velocity,
     post_simple_transaction_with_hit_velocity,
     post_simple_transaction_with_ec_account_set,
-    post_and_recalculate_ec_account_set,
-    post_and_batch_recalculate_ec_account_set,
+    post_with_ec_stream_convergence,
 );
 criterion_main!(benches);

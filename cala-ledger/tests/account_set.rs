@@ -12,6 +12,7 @@ async fn errors_on_collision() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 
@@ -95,6 +96,7 @@ async fn balances() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 
@@ -236,6 +238,7 @@ async fn account_set_update() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 
@@ -271,6 +274,7 @@ async fn members_pagination() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
     let new_journal = helpers::test_journal();
@@ -393,6 +397,7 @@ async fn list_members_by_external_id() -> anyhow::Result<()> {
         CalaLedgerConfig::builder()
             .pool(pool)
             .exec_migrations(false)
+            .ec_rollup_enabled(false)
             .build()?,
     )
     .await?;
@@ -543,6 +548,22 @@ async fn eventually_consistent_balances() -> anyhow::Result<()> {
         .await
         .unwrap();
 
+    let await_ec_matches_inline = || {
+        let cala = cala.clone();
+        let journal_id = journal.id();
+        let inline_id = inline_set.id();
+        let ec_id = ec_set.id();
+        async move {
+            let inline_bal = cala.balances().find(journal_id, inline_id, btc).await?;
+            match cala.balances().find(journal_id, ec_id, btc).await {
+                Ok(ec_bal) => Ok(inline_bal.settled() == ec_bal.settled()
+                    && inline_bal.details.version == ec_bal.details.version),
+                // Not folded yet (bootstrap pending) — keep waiting.
+                Err(_) => Ok(false),
+            }
+        }
+    };
+
     // --- First batch: post 2 transactions ---
     for _ in 0..2 {
         let mut params = Params::new();
@@ -554,29 +575,11 @@ async fn eventually_consistent_balances() -> anyhow::Result<()> {
             .unwrap();
     }
 
-    // EC set should have NO balance inline
-    assert!(
-        cala.balances()
-            .find(journal.id(), ec_set.id(), btc)
-            .await
-            .is_err(),
-        "EC set should not have inline balance"
-    );
-
-    // First recalculate — processes all member history from scratch
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
-        .await
-        .unwrap();
-
-    // Verify EC matches inline after first batch
-    let inline_bal = cala
-        .balances()
-        .find(journal.id(), inline_set.id(), btc)
-        .await?;
-    let ec_bal = cala.balances().find(journal.id(), ec_set.id(), btc).await?;
-    assert_eq!(inline_bal.settled(), ec_bal.settled());
-    assert_eq!(inline_bal.details.version, ec_bal.details.version);
+    helpers::eventually(
+        "EC set converges after first batch",
+        await_ec_matches_inline,
+    )
+    .await?;
 
     // --- Second batch: post 2 more transactions ---
     for _ in 0..2 {
@@ -589,20 +592,11 @@ async fn eventually_consistent_balances() -> anyhow::Result<()> {
             .unwrap();
     }
 
-    // Second recalculate — incremental, only processes new changes
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
-        .await
-        .unwrap();
-
-    // Verify EC matches inline after second batch
-    let inline_bal_2 = cala
-        .balances()
-        .find(journal.id(), inline_set.id(), btc)
-        .await?;
-    let ec_bal_2 = cala.balances().find(journal.id(), ec_set.id(), btc).await?;
-    assert_eq!(inline_bal_2.settled(), ec_bal_2.settled());
-    assert_eq!(inline_bal_2.details.version, ec_bal_2.details.version);
+    helpers::eventually(
+        "EC set converges after second batch",
+        await_ec_matches_inline,
+    )
+    .await?;
 
     // Verify balance_history counts match across ALL currencies
     let inline_account_id = AccountId::from(&inline_set.id());
@@ -682,27 +676,28 @@ async fn eventually_consistent_balances() -> anyhow::Result<()> {
         );
     }
 
-    // Idempotency: calling recalculate again should be a no-op
-    cala.account_sets()
-        .recalculate_balances(ec_set.id())
-        .await
-        .unwrap();
-    let ec_bal_3 = cala.balances().find(journal.id(), ec_set.id(), btc).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let ec_bal_2 = cala.balances().find(journal.id(), ec_set.id(), btc).await?;
+    let inline_bal_2 = cala
+        .balances()
+        .find(journal.id(), inline_set.id(), btc)
+        .await?;
     assert_eq!(
+        inline_bal_2.settled(),
         ec_bal_2.settled(),
-        ec_bal_3.settled(),
-        "should be idempotent"
+        "should stay converged"
     );
     assert_eq!(
-        ec_bal_2.details.version, ec_bal_3.details.version,
-        "version should not change on idempotent call"
+        inline_bal_2.details.version, ec_bal_2.details.version,
+        "version should not change without new posts"
     );
 
+    cala.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn batch_recalculate_shared_members() -> anyhow::Result<()> {
+async fn ec_hierarchy_converges_from_stream() -> anyhow::Result<()> {
     let btc: Currency = "BTC".parse().unwrap();
 
     let pool = helpers::init_pool().await?;
@@ -814,66 +809,61 @@ async fn batch_recalculate_shared_members() -> anyhow::Result<()> {
             .unwrap();
     }
 
-    // Batch recalculate all three sets at once
-    cala.account_sets()
-        .recalculate_balances_batch(&[root.id(), set_a.id(), set_b.id()])
-        .await
-        .unwrap();
-
-    // Verify set_a: should reflect recipient's balance only
+    // Leaves are sync; await both children and the root EC sets converging.
     let recipient_bal = cala
         .balances()
         .find(journal.id(), recipient_account.id(), btc)
         .await?;
-    let set_a_bal = cala.balances().find(journal.id(), set_a.id(), btc).await?;
-    assert_eq!(
-        recipient_bal.settled(),
-        set_a_bal.settled(),
-        "set_a should match recipient"
-    );
-
-    // Verify set_b: should reflect extra's balance only
     let extra_bal = cala
         .balances()
         .find(journal.id(), extra_account.id(), btc)
         .await?;
-    let set_b_bal = cala.balances().find(journal.id(), set_b.id(), btc).await?;
-    assert_eq!(
-        extra_bal.settled(),
-        set_b_bal.settled(),
-        "set_b should match extra"
-    );
-
-    // Verify root: should be recipient + extra (transitive members from both child sets)
-    let root_bal = cala.balances().find(journal.id(), root.id(), btc).await?;
     let expected_root = recipient_bal.settled() + extra_bal.settled();
+
+    let expect_settled = |set_id: AccountSetId, expected: rust_decimal::Decimal| {
+        let cala = cala.clone();
+        let journal_id = journal.id();
+        move || {
+            let cala = cala.clone();
+            async move {
+                match cala.balances().find(journal_id, set_id, btc).await {
+                    Ok(bal) => Ok(bal.settled() == expected),
+                    Err(_) => Ok(false),
+                }
+            }
+        }
+    };
+
+    helpers::eventually(
+        "set_a converges to recipient",
+        expect_settled(set_a.id(), recipient_bal.settled()),
+    )
+    .await?;
+    helpers::eventually(
+        "set_b converges to extra",
+        expect_settled(set_b.id(), extra_bal.settled()),
+    )
+    .await?;
+    helpers::eventually(
+        "root converges to recipient + extra",
+        expect_settled(root.id(), expected_root),
+    )
+    .await?;
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let root_bal = cala.balances().find(journal.id(), root.id(), btc).await?;
     assert_eq!(
         expected_root,
         root_bal.settled(),
-        "root should be recipient + extra"
+        "root should stay at recipient + extra"
     );
 
-    // Idempotency: calling batch recalculate again should be a no-op
-    cala.account_sets()
-        .recalculate_balances_batch(&[root.id(), set_a.id(), set_b.id()])
-        .await
-        .unwrap();
-    let root_bal_2 = cala.balances().find(journal.id(), root.id(), btc).await?;
-    assert_eq!(
-        root_bal.settled(),
-        root_bal_2.settled(),
-        "batch recalculate should be idempotent"
-    );
-    assert_eq!(
-        root_bal.details.version, root_bal_2.details.version,
-        "version should not change on idempotent batch recalculate"
-    );
-
+    cala.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn deep_recalculate_expands_to_descendants() -> anyhow::Result<()> {
+async fn nested_ec_sets_converge_from_stream() -> anyhow::Result<()> {
     let btc: Currency = "BTC".parse().unwrap();
 
     let pool = helpers::init_pool().await?;
@@ -938,121 +928,40 @@ async fn deep_recalculate_expands_to_descendants() -> anyhow::Result<()> {
             .unwrap();
     }
 
-    // Deep recalculate from root only — child should also be recalculated
-    cala.account_sets()
-        .recalculate_balances_deep(&[root.id()])
-        .await
-        .unwrap();
-
+    // When the leaf posts, the outbox event maps to every EC set that
+    // contains the leaf.
     let recipient_bal = cala
         .balances()
         .find(journal.id(), recipient_account.id(), btc)
         .await?;
-    let child_bal = cala.balances().find(journal.id(), child.id(), btc).await?;
+    let expected = recipient_bal.settled();
+
+    helpers::eventually("child and root converge to recipient", || {
+        let cala = cala.clone();
+        let journal_id = journal.id();
+        let child_id = child.id();
+        let root_id = root.id();
+        async move {
+            let child_ok = matches!(
+                cala.balances().find(journal_id, child_id, btc).await,
+                Ok(bal) if bal.settled() == expected
+            );
+            let root_ok = matches!(
+                cala.balances().find(journal_id, root_id, btc).await,
+                Ok(bal) if bal.settled() == expected
+            );
+            Ok(child_ok && root_ok)
+        }
+    })
+    .await?;
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let root_bal = cala.balances().find(journal.id(), root.id(), btc).await?;
-
-    assert_eq!(
-        recipient_bal.settled(),
-        child_bal.settled(),
-        "child should match recipient"
-    );
-    assert_eq!(
-        recipient_bal.settled(),
-        root_bal.settled(),
-        "root should match recipient (same transitive member)"
-    );
-
-    // Idempotency
-    cala.account_sets()
-        .recalculate_balances_deep(&[root.id()])
-        .await
-        .unwrap();
     let root_bal_2 = cala.balances().find(journal.id(), root.id(), btc).await?;
     assert_eq!(root_bal.details.version, root_bal_2.details.version);
+    assert_eq!(expected, root_bal_2.settled());
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn list_eventually_consistent_ids() -> anyhow::Result<()> {
-    let pool = helpers::init_pool().await?;
-    let cala_config = CalaLedgerConfig::builder()
-        .pool(pool)
-        .exec_migrations(false)
-        .build()?;
-    let cala = CalaLedger::init(cala_config).await?;
-
-    let journal = cala
-        .journals()
-        .create(helpers::test_journal())
-        .await
-        .unwrap();
-
-    let inline_set = NewAccountSet::builder()
-        .id(AccountSetId::new())
-        .name("Inline Set")
-        .journal_id(journal.id())
-        .balance_rollup(BalanceRollup::Synchronous)
-        .build()
-        .unwrap();
-    let inline_set = cala.account_sets().create(inline_set).await.unwrap();
-
-    let mut expected_ec_ids = Vec::new();
-    for i in 0..3 {
-        let ec_set = NewAccountSet::builder()
-            .id(AccountSetId::new())
-            .name(format!("EC Set {i}"))
-            .journal_id(journal.id())
-            .balance_rollup(BalanceRollup::EventuallyConsistent)
-            .build()
-            .unwrap();
-        let ec_set = cala.account_sets().create(ec_set).await.unwrap();
-        expected_ec_ids.push(ec_set.id());
-    }
-
-    // Walk the full list in pages of 2 and collect all returned ids in order.
-    let mut collected = Vec::new();
-    let mut after: Option<AccountSetByIdCursor> = None;
-    loop {
-        let ret = cala
-            .account_sets()
-            .list_eventually_consistent_ids(es_entity::PaginatedQueryArgs {
-                first: 2,
-                after: after.take(),
-            })
-            .await?;
-        assert!(ret.entities.len() <= 2, "page should respect `first` limit");
-        collected.extend(ret.entities);
-        if !ret.has_next_page {
-            break;
-        }
-        after = ret.end_cursor;
-        assert!(
-            after.is_some(),
-            "next page requires an end cursor when has_next_page is true"
-        );
-    }
-
-    // EC ids should come out sorted by id ascending across pages.
-    let mut prev: Option<AccountSetId> = None;
-    for id in &collected {
-        if let Some(p) = prev {
-            assert!(p < *id, "ids must be strictly ascending across pages");
-        }
-        prev = Some(*id);
-    }
-
-    for id in &expected_ec_ids {
-        assert!(
-            collected.contains(id),
-            "eventually consistent set {id} should be listed across pages"
-        );
-    }
-    assert!(
-        !collected.contains(&inline_set.id()),
-        "inline set should not be listed as eventually consistent"
-    );
-
+    cala.shutdown().await?;
     Ok(())
 }
 
@@ -1067,6 +976,7 @@ async fn add_member_errors_when_member_has_history() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 
@@ -1157,6 +1067,7 @@ async fn remove_member_errors_when_member_has_history() -> anyhow::Result<()> {
     let cala_config = CalaLedgerConfig::builder()
         .pool(pool)
         .exec_migrations(false)
+        .ec_rollup_enabled(false)
         .build()?;
     let cala = CalaLedger::init(cala_config).await?;
 
@@ -1226,76 +1137,8 @@ async fn remove_member_errors_when_member_has_history() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `recalculate_balances` (and the batch / deep variants that funnel
-/// through `recalculate_balances_batch_in_op`) must reject non-EC
-/// account sets up front. Non-EC sets are maintained inline by posters
-/// and recalculating them is unsupported (it would race with the
-/// within-batch `nextval` ordering on the watermark and risk
-/// double-counting member-history rows that the original poster's
-/// fold-up already accounted for).
 #[tokio::test]
-async fn recalculate_balances_errors_on_non_ec_set() -> anyhow::Result<()> {
-    let pool = helpers::init_pool().await?;
-    let cala_config = CalaLedgerConfig::builder()
-        .pool(pool)
-        .exec_migrations(false)
-        .build()?;
-    let cala = CalaLedger::init(cala_config).await?;
-
-    let journal = cala
-        .journals()
-        .create(helpers::test_journal())
-        .await
-        .unwrap();
-
-    let inline_set = cala
-        .account_sets()
-        .create(
-            NewAccountSet::builder()
-                .id(AccountSetId::new())
-                .name("Inline Set")
-                .journal_id(journal.id())
-                .balance_rollup(BalanceRollup::Synchronous)
-                .build()
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    let err = cala
-        .account_sets()
-        .recalculate_balances(inline_set.id())
-        .await
-        .err()
-        .expect("recalculate_balances should fail on a non-EC set");
-
-    match err {
-        AccountSetError::CannotRecalculateNonEcSet { account_set_id } => {
-            assert_eq!(account_set_id, inline_set.id());
-        }
-        other => panic!("expected CannotRecalculateNonEcSet, got {other}"),
-    }
-
-    // The same rejection applies to `recalculate_balances_batch`.
-    let err = cala
-        .account_sets()
-        .recalculate_balances_batch(&[inline_set.id()])
-        .await
-        .err()
-        .expect("recalculate_balances_batch should fail on a non-EC set");
-    assert!(matches!(
-        err,
-        AccountSetError::CannotRecalculateNonEcSet { .. }
-    ));
-
-    Ok(())
-}
-
-/// `recalculate_balances_deep` walks the descendant tree of its inputs
-/// but should silently skip non-EC descendants — only the EC ones get
-/// recalculated. The non-EC descendant's balance is left untouched.
-#[tokio::test]
-async fn recalculate_balances_deep_skips_non_ec_descendants() -> anyhow::Result<()> {
+async fn stream_folds_ec_sets_and_skips_non_ec() -> anyhow::Result<()> {
     let btc: Currency = "BTC".parse().unwrap();
 
     let pool = helpers::init_pool().await?;
@@ -1396,10 +1239,8 @@ async fn recalculate_balances_deep_skips_non_ec_descendants() -> anyhow::Result<
         .await
         .unwrap();
 
-    // Post to leaf_a — propagates up through the EC chain (ec_child,
-    // ec_root) only as membership; posters do not write
-    // `cala_current_balances` rows for EC ancestors, so neither
-    // ec_child nor ec_root has a balance until we recalc.
+    // Post to leaf_a — the poster skips both EC ancestors (ec_child,
+    // ec_root); the consumer folds them shortly after.
     let mut params = Params::new();
     params.insert("journal_id", journal.id().to_string());
     params.insert("sender", sender_account.id());
@@ -1410,8 +1251,8 @@ async fn recalculate_balances_deep_skips_non_ec_descendants() -> anyhow::Result<
 
     // Post to leaf_b — propagates up through the non-EC inline_child
     // synchronously (its `cala_current_balances` row is updated by the
-    // poster's fold-up). The EC ec_root ancestor is filtered out of
-    // the poster fold and stays at zero.
+    // poster's fold-up). The EC ec_root ancestor is skipped by the poster
+    // and converges via the consumer.
     let mut params = Params::new();
     params.insert("journal_id", journal.id().to_string());
     params.insert("sender", sender_account.id());
@@ -1420,61 +1261,51 @@ async fn recalculate_balances_deep_skips_non_ec_descendants() -> anyhow::Result<
         .await
         .unwrap();
 
-    // Snapshot inline_child's balance before the deep recalc, so we
-    // can prove the deep recalc leaves it untouched.
+    // Snapshot inline_child's poster-maintained balance now, so we can
+    // prove the consumer leaves it untouched while it folds the EC sets.
     let inline_before = cala
         .balances()
         .find(journal.id(), inline_child.id(), btc)
         .await?;
 
-    cala.account_sets()
-        .recalculate_balances_deep(&[ec_root.id()])
-        .await
-        .unwrap();
-
     let leaf_a_bal = cala.balances().find(journal.id(), leaf_a.id(), btc).await?;
     let leaf_b_bal = cala.balances().find(journal.id(), leaf_b.id(), btc).await?;
-    let ec_child_bal = cala
-        .balances()
-        .find(journal.id(), ec_child.id(), btc)
-        .await?;
-    let ec_root_bal = cala
-        .balances()
-        .find(journal.id(), ec_root.id(), btc)
-        .await?;
+
+    helpers::eventually("ec_child and ec_root converge", || {
+        let cala = cala.clone();
+        let journal_id = journal.id();
+        let child_id = ec_child.id();
+        let root_id = ec_root.id();
+        let expected_child = leaf_a_bal.settled();
+        let expected_root = leaf_a_bal.settled() + leaf_b_bal.settled();
+        async move {
+            let child_ok = matches!(
+                cala.balances().find(journal_id, child_id, btc).await,
+                Ok(bal) if bal.settled() == expected_child
+            );
+            let root_ok = matches!(
+                cala.balances().find(journal_id, root_id, btc).await,
+                Ok(bal) if bal.settled() == expected_root
+            );
+            Ok(child_ok && root_ok)
+        }
+    })
+    .await?;
+
     let inline_after = cala
         .balances()
         .find(journal.id(), inline_child.id(), btc)
         .await?;
-
-    // The EC descendant got recalculated and now reflects its own
-    // exclusive leaf member.
-    assert_eq!(
-        leaf_a_bal.settled(),
-        ec_child_bal.settled(),
-        "ec_child should match leaf_a after deep recalc"
-    );
-
-    // The EC root sees both transitive leaves (leaf_a via ec_child and
-    // leaf_b via inline_child), regardless of whether the path runs
-    // through an EC or non-EC intermediate set.
-    assert_eq!(
-        leaf_a_bal.settled() + leaf_b_bal.settled(),
-        ec_root_bal.settled(),
-        "ec_root should equal leaf_a + leaf_b after deep recalc"
-    );
-
-    // The non-EC descendant must be left exactly as it was before the
-    // deep recalc — no version bump, no balance change.
     assert_eq!(
         inline_before.settled(),
         inline_after.settled(),
-        "non-EC descendant settled balance should be untouched by deep recalc"
+        "non-EC descendant settled balance should be untouched by the consumer"
     );
     assert_eq!(
         inline_before.details.version, inline_after.details.version,
         "non-EC descendant version should not change"
     );
 
+    cala.shutdown().await?;
     Ok(())
 }

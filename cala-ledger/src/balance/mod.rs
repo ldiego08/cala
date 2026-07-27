@@ -1,30 +1,43 @@
-//! # EC recalc <-> poster ordering invariant
+//! # Balance materialization
 //!
-//! `cala_current_balances.latest_seq` is a watermark meaning
-//! *"member-history up to this seq has been folded into the set
-//! balance"*. It is maintained as a side-effect of `insert_new_snapshots`
-//! (the `ON CONFLICT DO UPDATE` bumps `latest_seq` to `MAX(seq)` of the
-//! rows just inserted), so every poster's write to a non-EC ancestor
-//! advances the ancestor's watermark synchronously, and every recalc on
-//! an EC set advances that set's watermark to the max seq of the
-//! synthesized snapshots it just wrote.
+//! Account-set balances are kept up to date in two ways:
 //!
-//! Posters take a shared advisory lock on every account they write
-//! (leaves and ancestors, EC and non-EC alike), and recalcs take an
-//! exclusive lock on every set they recalculate (same key space).
-//! Shared/shared does not block, so concurrent posters proceed in
-//! parallel; exclusive blocks until all in-flight posters touching the
-//! locked set's members have committed. Under that exclusive lock there
-//! can be no uncommitted poster row whose seq sits between the recalc's
-//! input max and its output max — every such poster is either committed
-//! before the recalc reads (and folded in), or blocked at the SHARED
-//! acquisition until the recalc commits (and gets a fresh seq strictly
-//! greater than every seq the recalc consumed). So `MAX(seq)` of the
-//! recalc's output rows is a safe watermark, and the next recalc's
-//! `seq > latest_seq` filter cannot drop a real row.
+//! - **Synchronous sets** — updated in the same transaction as the post
+//!   (`update_balances_in_op` writes the leaf and every non-EC ancestor).
+//! - **Eventually-consistent (EC) sets** — skipped at post time; a background
+//!   job in [`ec_rollup`] reads outbox `Balance*` / `EffectiveBalance*` events
+//!   and folds each change into the sets that own that leaf.
+//!
+//! ## Invariants for the streaming fold
+//!
+//! 1. **Exactly-once via the outbox cursor.** Set snapshots and the job's
+//!    stream position commit in one transaction. A fence (compare-and-set on
+//!    the job row) stops overlapping runners from double-writing.
+//!
+//! 2. **Per-balance version order.** Posters lock each
+//!    `(journal, account, currency)` and write the outbox row in the same
+//!    txn, so version *n* always appears before *n+1*. Different balances
+//!    only add, so their order relative to each other does not matter.
+//!
+//! 3. **Bootstrap mark `S_b`.** The outbox has no events for pre-outbox
+//!    history, so each EC set is caught up once from `cala_balance_history`
+//!    under an exclusive lock. Under that lock we record the outbox max as
+//!    `S_b`. The stream folds an event into a set only when
+//!    `event.sequence > S_b`.
+//!
+//! 4. **`latest_seq` is bootstrap-only.** The legacy history watermark on
+//!    `cala_current_balances` is used only inside bootstrap (to avoid
+//!    double-counting already-materialized history). It is never used to
+//!    dedup the stream: history `seq` and outbox `sequence` are independent
+//!    and can disagree under concurrent posters.
+//!
+//! 5. **Frozen membership.** Members (including leaves under a nested set)
+//!    with balance history cannot be added or removed. That keeps the
+//!    leaf→EC-set map stable for the consumer without locking the post path.
 
 mod account_balance;
 mod cursor;
+pub(crate) mod ec_rollup;
 mod effective;
 pub mod error;
 mod repo;
@@ -35,11 +48,11 @@ use sqlx::PgPool;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tracing::instrument;
 
+use cala_types::{balance::EffectiveBalanceSnapshot, entry::EntryValues, primitives::*};
 pub use cala_types::{
     balance::{BalanceAmount, BalanceSnapshot},
     journal::JournalValues,
 };
-use cala_types::{entry::EntryValues, primitives::*};
 
 use crate::{journal::Journals, outbox::*, primitives::JournalId};
 
@@ -278,7 +291,7 @@ impl Balances {
         skip(self, op),
         err(level = "warn")
     )]
-    pub(crate) async fn recalculate_account_set_balances_batch_in_op(
+    async fn recalculate_account_set_balances_batch_in_op(
         &self,
         op: &mut impl es_entity::AtomicOperation,
         journal_id: JournalId,
@@ -349,6 +362,331 @@ impl Balances {
         }
 
         Ok(())
+    }
+
+    #[instrument(
+        name = "cala_ledger.balances.bootstrap_account_set_in_op",
+        skip(self, op),
+        err(level = "warn")
+    )]
+    pub(super) async fn bootstrap_account_set_in_op(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        journal_id: JournalId,
+        account_set_id: AccountSetId,
+    ) -> Result<Option<i64>, BalanceError> {
+        let lock_target: HashSet<AccountId> =
+            std::iter::once(AccountId::from(&account_set_id)).collect();
+        self.repo
+            .lock_accounts_exclusive_in_op(op, &lock_target)
+            .await?;
+
+        // Double-check under the lock: someone else may have bootstrapped
+        // this set while we were waiting to acquire it.
+        if self
+            .repo
+            .find_bootstrap_seq(op, account_set_id)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        // One-time catch-up from member history (legacy recalc). Skips rows
+        // already covered by `latest_seq` so we don't double-count.
+        self.recalculate_account_set_balances_batch_in_op(op, journal_id, &[account_set_id])
+            .await?;
+
+        let s_b = self.repo.max_outbox_seq(op).await?;
+        self.repo.insert_bootstrap(op, account_set_id, s_b).await?;
+        Ok(Some(s_b))
+    }
+
+    pub(super) async fn fetch_ec_mappings(
+        &self,
+        journal_ids: &[JournalId],
+        account_ids: &[AccountId],
+    ) -> Result<EcMappings, BalanceError> {
+        let rows = self
+            .repo
+            .fetch_ec_mappings_for_accounts(journal_ids, account_ids)
+            .await?;
+
+        let mut by_account: HashMap<(JournalId, AccountId), Vec<(AccountSetId, i64)>> =
+            HashMap::new();
+        let mut unbootstrapped: HashMap<AccountSetId, JournalId> = HashMap::new();
+        for row in rows {
+            match row.bootstrap_seq {
+                Some(s_b) => {
+                    by_account
+                        .entry((row.journal_id, row.account_id))
+                        .or_default()
+                        .push((row.account_set_id, s_b));
+                }
+                // A set with no bootstrap row must not be folded into —
+                // its past is not materialized yet.
+                None => {
+                    unbootstrapped.insert(row.account_set_id, row.journal_id);
+                }
+            }
+        }
+        Ok(EcMappings {
+            by_account,
+            unbootstrapped,
+        })
+    }
+
+    pub(super) async fn list_unbootstrapped_ec_sets(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<(AccountSetId, JournalId)>, BalanceError> {
+        self.repo.list_unbootstrapped_ec_sets(limit).await
+    }
+
+    pub(super) async fn outbox_high_water_in_op(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+    ) -> Result<i64, BalanceError> {
+        self.repo.max_outbox_seq(op).await
+    }
+
+    #[instrument(
+        name = "cala_ledger.balances.fold_ec_events_in_op",
+        skip(self, op, events, mappings),
+        fields(
+            events = events.len(),
+            consumed = tracing::field::Empty,
+            snapshots = tracing::field::Empty,
+            sets_touched = tracing::field::Empty,
+        ),
+        err(level = "warn")
+    )]
+    pub(super) async fn fold_ec_events_in_op(
+        &self,
+        op: &mut impl es_entity::AtomicOperation,
+        events: &[EcStreamEvent],
+        mappings: &EcMappings,
+    ) -> Result<EcFoldOutcome, BalanceError> {
+        /// Max set-updates per fold txn.
+        const MAX_SNAPSHOTS_PER_FOLD: usize = 10_000;
+
+        let cost_of = |seq: i64, key: &(JournalId, AccountId)| -> usize {
+            mappings
+                .by_account
+                .get(key)
+                .map(|targets| targets.iter().filter(|(_, s_b)| seq > *s_b).count())
+                .unwrap_or(0)
+        };
+
+        // Step 1: How much of this batch can we safely do in this transaction?
+        let mut consumed = 0usize;
+        let mut projected = 0usize;
+        for event in events {
+            let cost = match &event.payload {
+                EcEventPayload::Ignored => 0,
+                EcEventPayload::Balance(snap) => {
+                    cost_of(event.seq, &(snap.journal_id, snap.account_id))
+                }
+                EcEventPayload::Effective(snap) => {
+                    cost_of(event.seq, &(snap.journal_id, snap.account_id))
+                }
+            };
+            if consumed > 0 && projected + cost > MAX_SNAPSHOTS_PER_FOLD {
+                break;
+            }
+            projected += cost;
+            consumed += 1;
+        }
+        let events = &events[..consumed];
+        tracing::Span::current().record("consumed", consumed);
+
+        // Step 2: Sort this prefix into buckets by journal, and note what
+        // each bucket needs. The additional `for event in events` loop can
+        // be merged with Step 1, but is kept separate for clarity.
+        #[derive(Default)]
+        struct JournalGroup<'a> {
+            /// Leaf balance events in order (needed to compute deltas).
+            balance_rows: Vec<(i64, &'a BalanceSnapshot)>,
+            /// Leaf account -> EC sets that contain it.
+            memberships: HashMap<AccountId, Vec<AccountSetId>>,
+            /// EC sets that get at least one ordinary fold this batch.
+            active_sets: HashMap<AccountSetId, i64>,
+            /// EC sets with an effective event -> earliest date to rebuild from.
+            effective_dates: HashMap<AccountSetId, NaiveDate>,
+        }
+
+        let mut groups: HashMap<JournalId, JournalGroup<'_>> = HashMap::new();
+        for event in events {
+            match &event.payload {
+                EcEventPayload::Ignored => {}
+                EcEventPayload::Balance(snap) => {
+                    let key = (snap.journal_id, snap.account_id);
+                    let Some(targets) = mappings.by_account.get(&key) else {
+                        continue;
+                    };
+                    let group = groups.entry(snap.journal_id).or_default();
+                    group.balance_rows.push((event.seq, snap));
+                    group
+                        .memberships
+                        .entry(snap.account_id)
+                        .or_insert_with(|| targets.iter().map(|(set, _)| *set).collect());
+                    for (set, s_b) in targets {
+                        if event.seq > *s_b {
+                            group.active_sets.insert(*set, *s_b);
+                        }
+                    }
+                }
+                EcEventPayload::Effective(snap) => {
+                    let key = (snap.journal_id, snap.account_id);
+                    let Some(targets) = mappings.by_account.get(&key) else {
+                        continue;
+                    };
+                    let group = groups.entry(snap.journal_id).or_default();
+                    for (set, s_b) in targets {
+                        if event.seq > *s_b {
+                            // Keep the earliest date per set; rebuild from there forward.
+                            group
+                                .effective_dates
+                                .entry(*set)
+                                .and_modify(|d| *d = (*d).min(snap.effective))
+                                .or_insert(snap.effective);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3: Lock every EC set we're about to update — shared, not exclusive.
+        let lock_targets: HashSet<AccountId> = groups
+            .values()
+            .flat_map(|g| {
+                g.active_sets
+                    .keys()
+                    .chain(g.effective_dates.keys())
+                    .map(AccountId::from)
+            })
+            .collect();
+        if lock_targets.is_empty() {
+            tracing::Span::current().record("snapshots", 0_usize);
+            tracing::Span::current().record("sets_touched", 0_usize);
+            return Ok(EcFoldOutcome {
+                consumed,
+                snapshots: 0,
+                sets_touched: 0,
+            });
+        }
+        self.repo
+            .lock_accounts_shared_in_op(op, &lock_targets)
+            .await?;
+
+        // Step 4: Get the previous version of each leaf balance so we can
+        // compute the delta (snapshot - predecessor).
+        let mut prev_keys: (Vec<JournalId>, Vec<AccountId>, Vec<String>, Vec<i32>) =
+            Default::default();
+        let mut seen: HashSet<(JournalId, AccountId, Currency)> = HashSet::new();
+        for group in groups.values() {
+            for (_, snap) in &group.balance_rows {
+                if seen.insert((snap.journal_id, snap.account_id, snap.currency))
+                    && snap.version > 1
+                {
+                    prev_keys.0.push(snap.journal_id);
+                    prev_keys.1.push(snap.account_id);
+                    prev_keys.2.push(snap.currency.code().to_string());
+                    prev_keys.3.push((snap.version - 1) as i32);
+                }
+            }
+        }
+        let mut prev_snapshots = if prev_keys.0.is_empty() {
+            HashMap::new()
+        } else {
+            self.repo.fetch_prev_snapshots(op, &prev_keys).await?
+        };
+
+        // Steps 5-6: Per journal group, load the target sets' current
+        // balances, replay the deltas, and insert the new snapshots.
+        let mut total_snapshots = 0usize;
+        let mut total_sets = 0usize;
+        for (journal_id, group) in groups {
+            total_sets += group.active_sets.len();
+
+            if !group.active_sets.is_empty() {
+                let set_account_ids: Vec<AccountId> =
+                    group.active_sets.keys().map(AccountId::from).collect();
+                let loaded = self
+                    .repo
+                    .load_account_set_balances_batch(op, journal_id, &set_account_ids)
+                    .await?;
+
+                let mut set_states: HashMap<AccountSetId, SetRecalcState> = HashMap::new();
+                for (set_id, s_b) in &group.active_sets {
+                    let account_id = AccountId::from(set_id);
+                    let (balances, _legacy_watermark) =
+                        loaded.get(&account_id).cloned().unwrap_or_default();
+                    set_states.insert(*set_id, (account_id, balances, Some(*s_b)));
+                }
+
+                // Step 5: Build the delta rows.
+                let mut chain: HashMap<(AccountId, Currency), BalanceSnapshot> = HashMap::new();
+                let mut rows = Vec::with_capacity(group.balance_rows.len());
+                for (seq, snap) in &group.balance_rows {
+                    let chain_key = (snap.account_id, snap.currency);
+                    let prev_snapshot = match chain.get(&chain_key) {
+                        Some(prev) => Some(prev.clone()),
+                        None => {
+                            prev_snapshots.remove(&(journal_id, snap.account_id, snap.currency))
+                        }
+                    };
+                    chain.insert(chain_key, (*snap).clone());
+                    rows.push(MemberBalanceHistoryRow {
+                        snapshot: (*snap).clone(),
+                        prev_snapshot,
+                        seq: *seq,
+                    });
+                }
+
+                // Step 6: Replay deltas.
+                let new_snapshots = Self::replay_member_deltas_batch(
+                    journal_id,
+                    set_states,
+                    &group.memberships,
+                    rows,
+                );
+                total_snapshots += new_snapshots.len();
+                if !new_snapshots.is_empty() {
+                    self.repo
+                        .insert_new_snapshots(op, journal_id, new_snapshots)
+                        .await?;
+                }
+            }
+
+            // Step 7: Update effective balances for the EC sets that need it.
+            if !group.effective_dates.is_empty() {
+                let effective_set_ids: Vec<AccountSetId> =
+                    group.effective_dates.keys().copied().collect();
+                let full_memberships = self
+                    .repo
+                    .fetch_member_account_mappings(op, &effective_set_ids)
+                    .await?;
+
+                let mut by_date: HashMap<NaiveDate, Vec<AccountSetId>> = HashMap::new();
+                for (set_id, date) in group.effective_dates {
+                    by_date.entry(date).or_default().push(set_id);
+                }
+                for (date, set_ids) in by_date {
+                    self.effective
+                        .rebuild_from_date_in_op(op, journal_id, &set_ids, &full_memberships, date)
+                        .await?;
+                }
+            }
+        }
+
+        tracing::Span::current().record("snapshots", total_snapshots);
+        tracing::Span::current().record("sets_touched", total_sets);
+        Ok(EcFoldOutcome {
+            consumed,
+            snapshots: total_snapshots,
+            sets_touched: total_sets,
+        })
     }
 
     #[instrument(name = "cala_ledger.balances.replay_member_deltas_batch", skip_all)]
@@ -509,6 +847,28 @@ impl Balances {
         new_balances.extend(latest_balances.into_values());
         new_balances
     }
+}
+
+pub(super) struct EcStreamEvent {
+    pub(super) seq: i64,
+    pub(super) payload: EcEventPayload,
+}
+
+pub(super) enum EcEventPayload {
+    Balance(BalanceSnapshot),
+    Effective(EffectiveBalanceSnapshot),
+    Ignored,
+}
+
+pub(super) struct EcMappings {
+    pub(super) by_account: HashMap<(JournalId, AccountId), Vec<(AccountSetId, i64)>>,
+    pub(super) unbootstrapped: HashMap<AccountSetId, JournalId>,
+}
+
+pub(super) struct EcFoldOutcome {
+    pub(super) consumed: usize,
+    pub(super) snapshots: usize,
+    pub(super) sets_touched: usize,
 }
 
 #[cfg(test)]
