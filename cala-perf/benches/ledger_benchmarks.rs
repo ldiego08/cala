@@ -307,6 +307,10 @@ fn post_with_ec_stream_convergence(c: &mut Criterion) {
             }
         })
     });
+
+    rt.block_on(async move {
+        cala.shutdown().await.unwrap();
+    });
 }
 
 criterion_group!(
